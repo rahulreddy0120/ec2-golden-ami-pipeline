@@ -1,0 +1,314 @@
+name: linux-agents-install
+description: Install CloudWatch Agent, AWS CLI v2, and CrowdStrike Falcon Sensor on Amazon Linux/RHEL
+schemaVersion: 1.0
+
+phases:
+  - name: build
+    steps:
+      - name: InstallCWAgent
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              echo "=== Installing CloudWatch Agent ==="
+              
+              if command -v dnf >/dev/null 2>&1; then
+                echo "Using DNF package manager..."
+                dnf -y install amazon-cloudwatch-agent || {
+                  echo "WARNING: Failed to install CloudWatch Agent via DNF"
+                  exit 1
+                }
+              elif command -v yum >/dev/null 2>&1; then
+                echo "Using YUM package manager..."
+                yum -y install amazon-cloudwatch-agent || {
+                  echo "WARNING: Failed to install CloudWatch Agent via YUM"
+                  exit 1
+                }
+              elif command -v apt-get >/dev/null 2>&1; then
+                echo "Using APT package manager..."
+                apt-get update -y
+                if ! DEBIAN_FRONTEND=noninteractive apt-get install -y amazon-cloudwatch-agent; then
+                  echo "WARNING: APT package amazon-cloudwatch-agent not found, falling back to direct .deb download"
+                  ARCH=$(dpkg --print-architecture)
+                  if [ "$ARCH" = "amd64" ]; then
+                    DEB_URL="https://amazoncloudwatch-agent-us-west-2.s3.us-west-2.amazonaws.com/ubuntu/amd64/latest/amazon-cloudwatch-agent.deb"
+                  else
+                    DEB_URL="https://amazoncloudwatch-agent-us-west-2.s3.us-west-2.amazonaws.com/ubuntu/arm64/latest/amazon-cloudwatch-agent.deb"
+                  fi
+                  echo "Downloading CloudWatch Agent from $DEB_URL"
+                  curl -sSL "$DEB_URL" -o /tmp/amazon-cloudwatch-agent.deb
+                  if [ ! -f /tmp/amazon-cloudwatch-agent.deb ]; then
+                    echo "ERROR: Failed to download amazon-cloudwatch-agent.deb"
+                    exit 1
+                  fi
+                  dpkg -i /tmp/amazon-cloudwatch-agent.deb || {
+                    echo "ERROR: Failed to install amazon-cloudwatch-agent.deb"
+                    exit 1
+                  }
+                fi
+              else
+                echo "ERROR: No supported package manager found"
+                exit 1
+              fi
+              
+              echo "Verifying CloudWatch Agent installation..."
+              if command -v amazon-cloudwatch-agent-ctl >/dev/null 2>&1; then
+                echo "✓ CloudWatch Agent installed successfully"
+              else
+                echo "WARNING: CloudWatch Agent command not found"
+              fi
+              
+              echo "=== CloudWatch Agent installation completed ==="
+
+      - name: InstallAWSCLI
+        action: ExecuteBash
+        inputs:
+          commands:
+            - |
+              set -euo pipefail
+              echo "=== Installing AWS CLI v2 ==="
+              
+              echo "Installing dependencies..."
+              # Only install unzip if not already present
+              if ! command -v unzip >/dev/null 2>&1; then
+                echo "unzip not found, installing..."
+                if command -v dnf >/dev/null 2>&1; then
+                  dnf -y install --skip-broken unzip 2>/dev/null || true
+                elif command -v yum >/dev/null 2>&1; then
+                  yum -y install unzip 2>/dev/null || true
+                elif command -v apt-get >/dev/null 2>&1; then
+                  apt-get update -y && apt-get install -y unzip
+                fi
+              else
+                echo "unzip already installed"
+              fi
+              
+              # Determine architecture
+              ARCH=$(uname -m)
+              echo "Detected architecture: $ARCH"
+              
+              # AWS CLI URL works in both commercial and GovCloud
+              if [ "$ARCH" = "x86_64" ]; then
+                URL="https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
+                echo "Architecture: x86_64"
+              elif [ "$ARCH" = "aarch64" ]; then
+                URL="https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip"
+                echo "Architecture: aarch64 (arm64)"
+              else
+                echo "ERROR: Unsupported architecture: $ARCH"
+                exit 1
+              fi
+              
+              echo "Download URL: $URL"
+              echo "Downloading AWS CLI..."
+              
+              if ! curl -sSL "$URL" -o /tmp/awscliv2.zip; then
+                echo "ERROR: Failed to download AWS CLI"
+                exit 1
+              fi
+              
+              if [ ! -f /tmp/awscliv2.zip ]; then
+                echo "ERROR: AWS CLI zip file not found after download"
+                exit 1
+              fi
+              
+              FILE_SIZE=$(du -h /tmp/awscliv2.zip | cut -f1)
+              echo "Downloaded successfully (Size: $FILE_SIZE)"
+              
+              echo "Extracting AWS CLI..."
+              unzip -q /tmp/awscliv2.zip -d /tmp
+              
+              echo "Installing AWS CLI..."
+              /tmp/aws/install --update
+              
+              echo "Verifying AWS CLI installation..."
+              if command -v aws >/dev/null 2>&1; then
+                AWS_VERSION=$(aws --version 2>&1)
+                echo "✓ AWS CLI installed: $AWS_VERSION"
+              else
+                echo "WARNING: AWS CLI command not found"
+              fi
+              
+              echo "=== AWS CLI installation completed ==="
+
+      - name: InstallFalcon
+        action: ExecuteBash
+        inputs:
+          commands:
+            - |
+              set -euo pipefail
+              echo "=== Starting Falcon Sensor Installation ==="
+
+              # Determine architecture and package type based on OS
+              ARCH=$(uname -m)
+
+              # Check if Ubuntu/Debian (uses apt-get) or RHEL-based (uses dnf/yum)
+              if command -v apt-get >/dev/null 2>&1; then
+                PKG_TYPE="deb"
+                if [ "$ARCH" = "x86_64" ]; then
+                  S3_PATH="s3://falcon-sensors-downloader/falcon-sensors/latest-ubuntu-x86_64.deb"
+                  echo "OS: Ubuntu/Debian, Architecture: x86_64 (amd64)"
+                elif [ "$ARCH" = "aarch64" ]; then
+                  S3_PATH="s3://falcon-sensors-downloader/falcon-sensors/latest-ubuntu-arm64.deb"
+                  echo "OS: Ubuntu/Debian, Architecture: aarch64 (arm64)"
+                else
+                  echo "ERROR: Unsupported architecture: $ARCH"
+                  exit 1
+                fi
+              else
+                PKG_TYPE="rpm"
+                if [ "$ARCH" = "x86_64" ]; then
+                  S3_PATH="s3://falcon-sensors-downloader/falcon-sensors/latest-amazon-linux-x86_64.rpm"
+                  echo "OS: RHEL/Amazon Linux, Architecture: x86_64 (amd64)"
+                elif [ "$ARCH" = "aarch64" ]; then
+                  S3_PATH="s3://falcon-sensors-downloader/falcon-sensors/latest-amazon-linux-arm64.rpm"
+                  echo "OS: RHEL/Amazon Linux, Architecture: aarch64 (arm64)"
+                else
+                  echo "ERROR: Unsupported architecture: $ARCH"
+                  exit 1
+                fi
+              fi
+
+              # Get CID from Parameter Store
+              echo "Retrieving CrowdStrike CID from SSM Parameter Store..."
+              CID=$(aws ssm get-parameter --name "/crowdstrike/cid" --with-decryption --query "Parameter.Value" --output text --region us-east-1 2>&1)
+
+              if [ -z "$CID" ] || [ "$CID" = "None" ] || [[ "$CID" == *"Error"* ]]; then
+                echo "ERROR: Failed to retrieve CrowdStrike CID from SSM Parameter Store"
+                echo "Response: $CID"
+                echo "Please ensure the parameter '/crowdstrike/cid' exists in us-east-1"
+                exit 1
+              fi
+
+              echo "CID retrieved successfully"
+
+              # Store CID for reference
+              mkdir -p /opt/CrowdStrike
+              echo "$CID" > /opt/CrowdStrike/falcon.cid
+
+              # List available files in S3 (for debugging)
+              echo "Checking S3 bucket contents..."
+              aws s3 ls s3://falcon-sensors-downloader/falcon-sensors/ --region us-east-1 | grep -E "latest-" || echo "No latest files found or access denied"
+
+              # Download Falcon sensor
+              LOCAL_PKG="/tmp/falcon-sensor.${PKG_TYPE}"
+              echo "Downloading Falcon sensor from: $S3_PATH"
+              if ! aws s3 cp "$S3_PATH" "$LOCAL_PKG" --region us-east-1; then
+                echo "ERROR: Failed to download Falcon sensor from S3"
+                echo "Attempted path: $S3_PATH"
+                exit 1
+              fi
+
+              if [ ! -f "$LOCAL_PKG" ]; then
+                echo "ERROR: Falcon sensor file not found after download"
+                exit 1
+              fi
+
+              echo "Falcon sensor downloaded successfully"
+              ls -lh "$LOCAL_PKG"
+
+              # Install Falcon sensor based on package type
+              echo "Installing Falcon sensor package..."
+              if [ "$PKG_TYPE" = "deb" ]; then
+                dpkg -i "$LOCAL_PKG" || apt-get install -f -y
+              elif command -v dnf >/dev/null 2>&1; then
+                dnf -y install --nogpgcheck "$LOCAL_PKG"
+              else
+                yum -y install --nogpgcheck "$LOCAL_PKG"
+              fi
+              
+              # Verify installation
+              if [ ! -f /opt/CrowdStrike/falconctl ]; then
+                echo "ERROR: Falcon sensor installation failed - falconctl not found"
+                exit 1
+              fi
+              
+              # Configure CID
+              echo "Configuring Falcon sensor with CID..."
+              if ! /opt/CrowdStrike/falconctl -s --cid="$CID"; then
+                echo "ERROR: Failed to set CID"
+                exit 1
+              fi
+              
+              # Verify CID was set
+              echo "Verifying CID configuration..."
+              /opt/CrowdStrike/falconctl -g --cid
+              
+              # Enable and start service
+              echo "Enabling and starting Falcon sensor service..."
+              systemctl enable falcon-sensor
+              
+              if ! systemctl start falcon-sensor; then
+                echo "First start failed, retrying with fresh config..."
+                /opt/CrowdStrike/falconctl -s --cid="$CID"
+                systemctl restart falcon-sensor
+              fi
+              
+              # Wait for service to start (up to 60 seconds)
+              echo "Waiting for Falcon sensor to start..."
+              for i in {1..6}; do
+                sleep 10
+                if systemctl is-active --quiet falcon-sensor; then
+                  echo "✓ Falcon sensor is active and running"
+                  systemctl status falcon-sensor --no-pager
+                  exit 0
+                fi
+                echo "Attempt $i/6: Falcon sensor not yet active..."
+              done
+              
+              # Service didn't start properly
+              echo "WARNING: Falcon sensor service did not start within expected time"
+              systemctl status falcon-sensor --no-pager || true
+              journalctl -u falcon-sensor -n 50 --no-pager || true
+              exit 1
+
+  - name: validate
+    steps:
+      - name: VerifyCwAgent
+        action: ExecuteBash
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              echo "Verifying CloudWatch Agent..."
+              if command -v amazon-cloudwatch-agent-ctl >/dev/null 2>&1; then
+                echo "✓ CloudWatch Agent is installed"
+                amazon-cloudwatch-agent-ctl -a status 2>/dev/null || true
+              else
+                echo "WARNING: CloudWatch Agent command not found"
+                exit 1
+              fi
+
+      - name: VerifyAWSCLI
+        action: ExecuteBash
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              echo "Verifying AWS CLI..."
+              if command -v aws >/dev/null 2>&1; then
+                AWS_VERSION=$(aws --version 2>&1)
+                echo "✓ AWS CLI installed: $AWS_VERSION"
+              else
+                echo "WARNING: AWS CLI not found"
+                exit 1
+              fi
+
+      - name: VerifyFalconService
+        action: ExecuteBash
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              echo "Verifying Falcon Sensor..."
+              if systemctl is-active --quiet falcon-sensor; then
+                echo "✓ Falcon Sensor is running"
+              elif systemctl is-enabled --quiet falcon-sensor 2>/dev/null; then
+                echo "⚠ Falcon Sensor is enabled but not running (may start after reboot)"
+              else
+                echo "WARNING: Falcon Sensor is not enabled"
+                systemctl status falcon-sensor --no-pager 2>/dev/null || true
+                exit 1
+              fi
+

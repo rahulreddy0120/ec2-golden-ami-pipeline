@@ -1,0 +1,201 @@
+name: eks-networking-post-stig
+description: Configure firewall rules for EKS after STIG hardening (must run AFTER stig-build-linux)
+schemaVersion: 1.0
+
+phases:
+  - name: build
+    steps:
+      - name: ConfigureEKSFirewall
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              echo "=== Configuring EKS-required firewall rules post-STIG ==="
+              
+              # Detect if firewalld is active (STIG enables it)
+              if systemctl is-active --quiet firewalld; then
+                echo "Firewalld is active - configuring EKS zones and rules"
+                
+                # Create EKS-specific zone for pod networking
+                firewall-cmd --permanent --new-zone=eks-pods 2>/dev/null || echo "eks-pods zone may already exist"
+                
+                # Allow kubelet API (required for control plane -> node communication)
+                firewall-cmd --permanent --zone=public --add-port=10250/tcp
+                echo "✓ Opened kubelet API port 10250/tcp"
+                
+                # Allow NodePort services (standard Kubernetes range)
+                firewall-cmd --permanent --zone=public --add-port=30000-32767/tcp
+                firewall-cmd --permanent --zone=public --add-port=30000-32767/udp
+                echo "✓ Opened NodePort range 30000-32767"
+                
+                # Allow CoreDNS (pod networking)
+                firewall-cmd --permanent --zone=public --add-port=53/tcp
+                firewall-cmd --permanent --zone=public --add-port=53/udp
+                echo "✓ Opened DNS ports 53"
+                
+                # Allow VPC CNI networking (pod-to-pod communication)
+                # AL2023 EKS AMIs use VPC CNI which needs to allow RFC1918 ranges
+                firewall-cmd --permanent --zone=public --add-source=10.0.0.0/8
+                firewall-cmd --permanent --zone=public --add-source=172.16.0.0/12
+                firewall-cmd --permanent --zone=public --add-source=192.168.0.0/16
+                echo "✓ Allowed VPC CNI pod communication (RFC1918 ranges)"
+                
+                # Allow HTTPS for API server communication
+                firewall-cmd --permanent --zone=public --add-port=443/tcp
+                firewall-cmd --permanent --zone=public --add-port=6443/tcp
+                echo "✓ Opened Kubernetes API ports 443, 6443"
+                
+                # Allow webhook admission controller (if used)
+                firewall-cmd --permanent --zone=public --add-port=9443/tcp
+                echo "✓ Opened webhook port 9443"
+                
+                # Allow metrics-server and kubelet readonly
+                firewall-cmd --permanent --zone=public --add-port=10255/tcp
+                echo "✓ Opened kubelet readonly port 10255"
+                
+                # Allow node exporter (Prometheus monitoring)
+                firewall-cmd --permanent --zone=public --add-port=9100/tcp
+                echo "✓ Opened node exporter port 9100"
+                
+                # Allow CNI health check
+                firewall-cmd --permanent --zone=public --add-port=61678/tcp
+                echo "✓ Opened CNI health check port 61678"
+                
+                # Reload firewalld to apply changes
+                firewall-cmd --reload
+                echo "✓ Firewalld rules reloaded"
+                
+                # Verify configuration
+                echo ""
+                echo "=== Current Firewalld Configuration ==="
+                firewall-cmd --list-all
+                
+              else
+                echo "⚠ Firewalld not active - EKS networking should work but check iptables"
+                
+                # If iptables is being used instead, configure it
+                if command -v iptables >/dev/null 2>&1; then
+                  echo "Configuring iptables for EKS..."
+                  
+                  # Allow kubelet
+                  iptables -A INPUT -p tcp --dport 10250 -j ACCEPT
+                  
+                  # Allow NodePorts
+                  iptables -A INPUT -p tcp --dport 30000:32767 -j ACCEPT
+                  iptables -A INPUT -p udp --dport 30000:32767 -j ACCEPT
+                  
+                  # Allow DNS
+                  iptables -A INPUT -p tcp --dport 53 -j ACCEPT
+                  iptables -A INPUT -p udp --dport 53 -j ACCEPT
+                  
+                  # Allow API server
+                  iptables -A INPUT -p tcp --dport 443 -j ACCEPT
+                  iptables -A INPUT -p tcp --dport 6443 -j ACCEPT
+                  
+                  # Allow pod-to-pod (RFC1918)
+                  iptables -A INPUT -s 10.0.0.0/8 -j ACCEPT
+                  iptables -A INPUT -s 172.16.0.0/12 -j ACCEPT
+                  iptables -A INPUT -s 192.168.0.0/16 -j ACCEPT
+                  
+                  # Save iptables rules
+                  if command -v iptables-save >/dev/null 2>&1; then
+                    iptables-save > /etc/sysconfig/iptables 2>/dev/null || iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+                  fi
+                  
+                  echo "✓ iptables configured for EKS"
+                fi
+              fi
+              
+              echo ""
+              echo "=== EKS Networking Configuration Complete ==="
+
+      - name: DisableStrictPacketFiltering
+        action: ExecuteBash
+        inputs:
+          commands:
+            - |
+              # EKS requires relaxed reverse path filtering for pod networking
+              # STIG may have set this to strict (1), but EKS needs loose (2)
+              echo "Configuring reverse path filtering for EKS..."
+              
+              cat >> /etc/sysctl.d/99-eks.conf <<'EOF'
+              # EKS networking requirements (post-STIG)
+              # Reverse path filtering must be loose for VPC CNI
+              net.ipv4.conf.default.rp_filter = 2
+              net.ipv4.conf.all.rp_filter = 2
+              
+              # Enable IP forwarding (required for pod routing)
+              net.ipv4.ip_forward = 1
+              net.bridge.bridge-nf-call-iptables = 1
+              net.bridge.bridge-nf-call-ip6tables = 1
+              
+              # Increase connection tracking for high pod density
+              net.netfilter.nf_conntrack_max = 1000000
+              net.ipv4.netfilter.ip_conntrack_max = 1000000
+              
+              # Optimize for EKS workloads
+              net.ipv4.tcp_max_syn_backlog = 8096
+              net.core.somaxconn = 32768
+              EOF
+              
+              # Load kernel modules for bridge networking
+              modprobe br_netfilter || true
+              echo "br_netfilter" > /etc/modules-load.d/eks.conf
+              
+              # Apply sysctl settings
+              sysctl -p /etc/sysctl.d/99-eks.conf || true
+              
+              echo "✓ Kernel parameters configured for EKS"
+
+  - name: validate
+    steps:
+      - name: VerifyFirewallConfig
+        action: ExecuteBash
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              echo "Verifying EKS networking configuration..."
+              VALIDATION_PASSED=true
+
+              # Check firewalld configuration
+              if systemctl is-active --quiet firewalld; then
+                echo "Checking firewalld EKS rules..."
+                if ! firewall-cmd --list-ports | grep -q "10250"; then
+                  echo "WARNING: Port 10250 (kubelet) not open in firewalld"
+                  VALIDATION_PASSED=false
+                fi
+                if ! firewall-cmd --list-ports | grep -q "30000-32767"; then
+                  echo "WARNING: NodePort range 30000-32767 not open in firewalld"
+                  VALIDATION_PASSED=false
+                fi
+                if [ "$VALIDATION_PASSED" = true ]; then
+                  echo "✓ EKS firewall rules verified"
+                fi
+              else
+                echo "⚠ Firewalld not active - ensure iptables is configured for EKS"
+              fi
+
+              # Verify sysctl settings
+              echo "Checking kernel parameters..."
+              RP_FILTER=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null)
+              IP_FORWARD=$(sysctl -n net.ipv4.ip_forward 2>/dev/null)
+
+              if [ "$RP_FILTER" != "2" ]; then
+                echo "WARNING: rp_filter=$RP_FILTER (expected 2 for EKS)"
+                VALIDATION_PASSED=false
+              fi
+
+              if [ "$IP_FORWARD" != "1" ]; then
+                echo "WARNING: ip_forward=$IP_FORWARD (expected 1 for EKS)"
+                VALIDATION_PASSED=false
+              fi
+
+              if [ "$VALIDATION_PASSED" = true ]; then
+                echo "✓ EKS kernel parameters verified"
+              else
+                echo "ERROR: EKS networking validation failed"
+                exit 1
+              fi
+

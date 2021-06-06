@@ -1,0 +1,102 @@
+name: linux-updates-and-ssm
+description: Update OS packages, ensure SSM agent running (hardening applied by AWS STIG component)
+schemaVersion: 1.0
+
+phases:
+  - name: build
+    steps:
+      - name: UpdatePackages
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              if command -v dnf >/dev/null 2>&1; then
+                dnf -y update
+              elif command -v yum >/dev/null 2>&1; then
+                yum -y update
+              elif command -v apt-get >/dev/null 2>&1; then
+                apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
+              fi
+
+      - name: UpdateVulnerablePackages
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              if command -v dnf >/dev/null 2>&1; then
+                if rpm -qa 2>/dev/null | grep -q "grub"; then
+                  dnf -y update grub2-common grub2-tools grub2-tools-minimal grub2-efi-x64 grub2-efi-aa64 shim-x64 shim-aa64 2>/dev/null || true
+                  grub2-mkconfig -o /boot/grub2/grub.cfg 2>/dev/null || true
+                fi
+                if rpm -qa 2>/dev/null | grep -q "ansible"; then
+                  dnf -y update ansible python3-ansible 2>/dev/null || true
+                fi
+                if command -v ansible >/dev/null 2>&1 && python3 -m pip show ansible >/dev/null 2>&1; then
+                  python3 -m pip install --upgrade ansible 2>/dev/null || true
+                fi
+                if dnf list available 2>/dev/null | grep -q snakeyaml; then
+                  dnf -y update snakeyaml python3-pyyaml 2>/dev/null || true
+                fi
+              elif command -v yum >/dev/null 2>&1; then
+                if rpm -qa 2>/dev/null | grep -q "grub"; then
+                  yum -y update grub2-common grub2-tools grub2-tools-minimal grub2-efi-x64 grub2-efi-aa64 shim-x64 shim-aa64 2>/dev/null || true
+                  grub2-mkconfig -o /boot/grub2/grub.cfg 2>/dev/null || true
+                fi
+                if rpm -qa 2>/dev/null | grep -q "ansible"; then
+                  yum -y update ansible python3-ansible 2>/dev/null || true
+                fi
+                if command -v ansible >/dev/null 2>&1 && python3 -m pip show ansible >/dev/null 2>&1; then
+                  python3 -m pip install --upgrade ansible 2>/dev/null || true
+                fi
+              fi
+
+      - name: EnsureSSMAgent
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              if systemctl list-unit-files | grep -q amazon-ssm-agent; then
+                systemctl enable --now amazon-ssm-agent || true
+              elif snap list 2>/dev/null | grep -q amazon-ssm-agent; then
+                systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent || true
+              else
+                if command -v dnf >/dev/null 2>&1; then
+                  dnf -y install amazon-ssm-agent || true
+                  systemctl enable --now amazon-ssm-agent || true
+                elif command -v yum >/dev/null 2>&1; then
+                  yum -y install amazon-ssm-agent || true
+                  systemctl enable --now amazon-ssm-agent || true
+                elif command -v apt-get >/dev/null 2>&1; then
+                  apt-get update -y
+                  if DEBIAN_FRONTEND=noninteractive apt-get install -y amazon-ssm-agent; then
+                    systemctl enable --now amazon-ssm-agent || true
+                  else
+                    echo "APT amazon-ssm-agent package not found; installing via snap..."
+                    snap install amazon-ssm-agent --classic || true
+                    systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent || true
+                  fi
+                fi
+              fi
+
+  - name: validate
+    steps:
+      - name: VerifySSMAgent
+        action: ExecuteBash
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              echo "Verifying SSM Agent status..."
+              if systemctl is-active --quiet amazon-ssm-agent; then
+                echo "✓ SSM Agent (systemd) is running"
+              elif systemctl is-active --quiet snap.amazon-ssm-agent.amazon-ssm-agent; then
+                echo "✓ SSM Agent (snap) is running"
+              else
+                echo "WARNING: SSM Agent is not running"
+                systemctl status amazon-ssm-agent --no-pager 2>/dev/null || systemctl status snap.amazon-ssm-agent.amazon-ssm-agent --no-pager 2>/dev/null || true
+                exit 1
+              fi
+

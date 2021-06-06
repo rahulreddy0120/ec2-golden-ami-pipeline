@@ -1,0 +1,253 @@
+name: stig-high-remediation-al2023
+description: Remediate HIGH severity STIG findings for Amazon Linux 2023 (RPM verification, empty passwords)
+schemaVersion: 1.0
+
+phases:
+  - name: build
+    steps:
+      # HIGH: Prevent Login to Accounts With Empty Password
+      - name: PreventEmptyPasswordLogin
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              echo "=== Remediating HIGH: Prevent Login to Accounts With Empty Password ==="
+
+              # 1. Configure PAM to reject empty passwords in system-auth
+              echo "Configuring PAM to reject empty passwords..."
+
+              # For Amazon Linux 2023, modify system-auth and password-auth
+              for pam_file in /etc/pam.d/system-auth /etc/pam.d/password-auth; do
+                if [ -f "$pam_file" ]; then
+                  echo "Processing $pam_file..."
+
+                  # Remove nullok from pam_unix.so lines (allows empty passwords)
+                  if grep -q "nullok" "$pam_file"; then
+                    sed -i 's/\s*nullok//g' "$pam_file"
+                    echo "Removed 'nullok' option from $pam_file"
+                  fi
+
+                  # Ensure pam_unix.so has proper settings
+                  # The 'nullok' removal prevents empty password authentication
+                fi
+              done
+
+              # 2. Lock any accounts that have empty passwords in /etc/shadow
+              echo "Checking for accounts with empty passwords..."
+
+              while IFS=: read -r username password rest; do
+                # Check if password field is empty (no password set)
+                if [ -z "$password" ] || [ "$password" = "" ]; then
+                  # Skip system accounts we shouldn't modify
+                  if [ "$username" != "root" ]; then
+                    echo "Locking account with empty password: $username"
+                    passwd -l "$username" 2>/dev/null || true
+                  fi
+                fi
+              done < /etc/shadow
+
+              # 3. Ensure /etc/shadow permissions are correct
+              chmod 0000 /etc/shadow
+              chown root:root /etc/shadow
+
+              # 4. Configure login.defs to enforce password requirements
+              echo "Configuring /etc/login.defs..."
+              if [ -f /etc/login.defs ]; then
+                # Ensure PASS_MIN_LEN is set (minimum password length)
+                if grep -q "^PASS_MIN_LEN" /etc/login.defs; then
+                  sed -i 's/^PASS_MIN_LEN.*/PASS_MIN_LEN    15/' /etc/login.defs
+                else
+                  echo "PASS_MIN_LEN    15" >> /etc/login.defs
+                fi
+              fi
+
+              echo "=== Empty password prevention completed ==="
+
+      # HIGH: Verify and Correct File Permissions with RPM
+      - name: CorrectRPMPermissions
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              echo "=== Remediating HIGH: Verify and Correct File Permissions with RPM ==="
+
+              # Get list of packages with permission issues
+              echo "Checking for packages with permission issues..."
+
+              # rpm -Va returns non-zero if there are any issues, so we capture output
+              RPM_VERIFY=$(rpm -Va --nofiledigest --nodigest 2>/dev/null || true)
+
+              if [ -n "$RPM_VERIFY" ]; then
+                echo "Found permission issues, correcting..."
+
+                # Extract package names with permission issues (lines with .M in position 3)
+                # Format: SM5....T.  c /path/to/file
+                PERM_ISSUES=$(echo "$RPM_VERIFY" | grep "^.M" | awk '{print $NF}' || true)
+
+                if [ -n "$PERM_ISSUES" ]; then
+                  # Get unique package names for files with permission issues
+                  for file in $PERM_ISSUES; do
+                    if [ -e "$file" ]; then
+                      PKG=$(rpm -qf "$file" 2>/dev/null || true)
+                      if [ -n "$PKG" ] && [ "$PKG" != "file $file is not owned by any package" ]; then
+                        echo "Restoring permissions for package: $PKG"
+                        rpm --setperms "$PKG" 2>/dev/null || true
+                      fi
+                    fi
+                  done
+                fi
+
+                # Also restore permissions for all installed packages to be thorough
+                echo "Running comprehensive permission restore..."
+                rpm -qa | while read -r pkg; do
+                  rpm --setperms "$pkg" 2>/dev/null || true
+                done
+              else
+                echo "No permission issues found"
+              fi
+
+              echo "=== RPM permission correction completed ==="
+
+      # HIGH: Verify File Hashes with RPM
+      - name: VerifyRPMHashes
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              echo "=== Remediating HIGH: Verify File Hashes with RPM ==="
+
+              # Note: File hash mismatches can be caused by:
+              # 1. Legitimate config file changes
+              # 2. Package corruption
+              # 3. Security issues
+
+              # Get list of files with hash mismatches (excluding config files)
+              echo "Checking for files with hash mismatches..."
+
+              # rpm -Va format: SM5DLUGTP
+              # Position 3 (5) indicates MD5 sum difference
+              RPM_HASH_ISSUES=$(rpm -Va 2>/dev/null | grep "^..5" | grep -v " c " || true)
+
+              if [ -n "$RPM_HASH_ISSUES" ]; then
+                echo "Found files with hash mismatches (non-config files):"
+                echo "$RPM_HASH_ISSUES"
+
+                # Get unique packages that need reinstallation
+                PACKAGES_TO_REINSTALL=""
+
+                while IFS= read -r line; do
+                  FILE=$(echo "$line" | awk '{print $NF}')
+                  if [ -e "$FILE" ]; then
+                    PKG=$(rpm -qf "$FILE" 2>/dev/null || true)
+                    if [ -n "$PKG" ] && [ "$PKG" != "file $FILE is not owned by any package" ]; then
+                      # Extract just the package name without version
+                      PKG_NAME=$(echo "$PKG" | sed 's/-[0-9].*$//')
+                      if ! echo "$PACKAGES_TO_REINSTALL" | grep -q "$PKG_NAME"; then
+                        PACKAGES_TO_REINSTALL="$PACKAGES_TO_REINSTALL $PKG_NAME"
+                      fi
+                    fi
+                  fi
+                done <<< "$RPM_HASH_ISSUES"
+
+                # Reinstall packages with hash mismatches
+                if [ -n "$PACKAGES_TO_REINSTALL" ]; then
+                  echo "Reinstalling packages to restore file hashes:$PACKAGES_TO_REINSTALL"
+                  for pkg in $PACKAGES_TO_REINSTALL; do
+                    echo "Reinstalling: $pkg"
+                    dnf reinstall -y "$pkg" 2>/dev/null || yum reinstall -y "$pkg" 2>/dev/null || true
+                  done
+                fi
+              else
+                echo "No non-config file hash mismatches found"
+              fi
+
+              # Report config file changes (these are expected and should not be reinstalled)
+              CONFIG_CHANGES=$(rpm -Va 2>/dev/null | grep "^..5" | grep " c " || true)
+              if [ -n "$CONFIG_CHANGES" ]; then
+                echo ""
+                echo "Note: The following config file changes are expected and preserved:"
+                echo "$CONFIG_CHANGES"
+              fi
+
+              echo "=== RPM hash verification completed ==="
+
+      # Additional hardening to ensure compliance
+      - name: AdditionalSecurityHardening
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              echo "=== Applying additional security hardening ==="
+
+              # Ensure root account cannot login directly (except via console)
+              echo "Configuring direct root login restrictions..."
+              if [ ! -f /etc/securetty ]; then
+                touch /etc/securetty
+              fi
+              # Allow only console logins for root
+              echo "console" > /etc/securetty
+
+              # Ensure password hashing uses SHA512
+              echo "Ensuring SHA512 password hashing..."
+              if [ -f /etc/login.defs ]; then
+                sed -i 's/^ENCRYPT_METHOD.*/ENCRYPT_METHOD SHA512/' /etc/login.defs 2>/dev/null || \
+                  echo "ENCRYPT_METHOD SHA512" >> /etc/login.defs
+              fi
+
+              # Set proper permissions on critical files
+              echo "Setting permissions on critical system files..."
+              chmod 644 /etc/passwd
+              chmod 0000 /etc/shadow
+              chmod 644 /etc/group
+              chmod 0000 /etc/gshadow 2>/dev/null || true
+
+              # Ensure no world-writable files in /etc
+              echo "Checking for world-writable files in /etc..."
+              find /etc -type f -perm -0002 -exec chmod o-w {} \; 2>/dev/null || true
+
+              echo "=== Additional security hardening completed ==="
+
+  - name: validate
+    steps:
+      - name: ValidateEmptyPasswords
+        action: ExecuteBash
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              echo "Validating empty password prevention..."
+
+              # Check PAM configuration
+              if grep -q "nullok" /etc/pam.d/system-auth 2>/dev/null; then
+                echo "WARNING: nullok still present in system-auth"
+              else
+                echo "OK: system-auth does not allow empty passwords"
+              fi
+
+              # Check for accounts with empty passwords
+              EMPTY_PASS=$(awk -F: '($2 == "") {print $1}' /etc/shadow 2>/dev/null || true)
+              if [ -n "$EMPTY_PASS" ]; then
+                echo "WARNING: Accounts with empty passwords found: $EMPTY_PASS"
+              else
+                echo "OK: No accounts with empty passwords"
+              fi
+
+      - name: ValidateRPMIntegrity
+        action: ExecuteBash
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              echo "Validating RPM file integrity..."
+
+              # Check for permission issues
+              PERM_ISSUES=$(rpm -Va --nofiledigest 2>/dev/null | grep "^.M" | wc -l || true)
+              echo "Permission issues remaining: $PERM_ISSUES"
+
+              # Check for hash issues (non-config files)
+              HASH_ISSUES=$(rpm -Va 2>/dev/null | grep "^..5" | grep -v " c " | wc -l || true)
+              echo "Hash issues (non-config) remaining: $HASH_ISSUES"

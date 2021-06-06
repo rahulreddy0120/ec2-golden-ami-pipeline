@@ -1,0 +1,208 @@
+name: windows-agents-install
+description: Install CloudWatch Agent, AWS CLI v2, and CrowdStrike Falcon Sensor on Windows
+schemaVersion: 1.0
+
+phases:
+  - name: build
+    steps:
+      - name: InstallCWAgent
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - |
+              Write-Host "Installing CloudWatch Agent"
+              $ErrorActionPreference = 'Stop'
+              try {
+                  New-Item -ItemType Directory -Path "C:\Temp" -Force | Out-Null
+                  $arch = (Get-CimInstance Win32_Processor).Architecture
+                  if ($arch -eq 9) {
+                      $cwUrl = "https://amazoncloudwatch-agent-us-east-1.s3.us-east-1.amazonaws.com/windows/amd64/latest/amazon-cloudwatch-agent.msi"
+                  } elseif ($arch -eq 12) {
+                      $cwUrl = "https://amazoncloudwatch-agent-us-east-1.s3.us-east-1.amazonaws.com/windows/arm64/latest/amazon-cloudwatch-agent.msi"
+                  } else {
+                      throw "Unsupported CPU architecture: $arch"
+                  }
+                  $cwMsi = "C:\Temp\AmazonCloudWatchAgent.msi"
+                  $ProgressPreference = 'SilentlyContinue'
+                  Invoke-WebRequest -Uri $cwUrl -OutFile $cwMsi -UseBasicParsing -ErrorAction Stop
+                  if (-not (Test-Path $cwMsi)) { throw "Download failed" }
+                  Write-Host "Downloaded: $([math]::Round((Get-Item $cwMsi).Length/1MB,2)) MB"
+                  $process = Start-Process msiexec.exe -ArgumentList "/i `"$cwMsi`" /qn /l*v C:\Temp\cwagent-install.log" -Wait -PassThru
+                  if ($process.ExitCode -ne 0) {
+                      Write-Host "Exit code: $($process.ExitCode)"
+                      if (Test-Path "C:\Temp\cwagent-install.log") { Get-Content "C:\Temp\cwagent-install.log" -Tail 10 }
+                  }
+                  Start-Sleep -Seconds 5
+                  $svc = Get-Service -Name AmazonCloudWatchAgent -ErrorAction SilentlyContinue
+                  if ($svc) {
+                      Set-Service -Name AmazonCloudWatchAgent -StartupType Automatic
+                      Start-Service -Name AmazonCloudWatchAgent -ErrorAction SilentlyContinue
+                      Start-Sleep -Seconds 3
+                      Write-Host "CW Agent: $((Get-Service -Name AmazonCloudWatchAgent).Status)"
+                  }
+              } catch {
+                  Write-Host "ERROR: $_"
+                  throw
+              }
+
+      - name: InstallAWSCLI
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - |
+              Write-Host "Installing AWS CLI v2"
+              $ErrorActionPreference = 'Stop'
+              try {
+                  New-Item -ItemType Directory -Path "C:\Temp" -Force | Out-Null
+                  $ProgressPreference = 'SilentlyContinue'
+                  $awsMsi = "C:\Temp\AWSCLIV2.msi"
+                  Invoke-WebRequest -Uri "https://awscli.amazonaws.com/AWSCLIV2.msi" -OutFile $awsMsi -UseBasicParsing -ErrorAction Stop
+                  if (-not (Test-Path $awsMsi)) { throw "Download failed" }
+                  Write-Host "Downloaded: $([math]::Round((Get-Item $awsMsi).Length/1MB,2)) MB"
+                  $process = Start-Process msiexec.exe -ArgumentList "/i `"$awsMsi`" /quiet /norestart /l*v C:\Temp\awscli-install.log" -Wait -PassThru
+                  if ($process.ExitCode -ne 0 -and $process.ExitCode -ne 3010) {
+                      Write-Host "Exit code: $($process.ExitCode)"
+                      if (Test-Path "C:\Temp\awscli-install.log") { Get-Content "C:\Temp\awscli-install.log" -Tail 10 }
+                  }
+                  Start-Sleep -Seconds 2
+                  $awsExe = "C:\Program Files\Amazon\AWSCLIV2\aws.exe"
+                  if (Test-Path $awsExe) {
+                      Write-Host "AWS CLI: $(& $awsExe --version 2>&1)"
+                  }
+              } catch {
+                  Write-Host "ERROR: $_"
+                  throw
+              }
+
+      - name: InstallFalcon
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - |
+              Write-Host "Installing Falcon Sensor"
+              $ErrorActionPreference = 'Stop'
+              try {
+                  New-Item -ItemType Directory -Path "C:\Temp" -Force | Out-Null
+                  $s3Path = "s3://falcon-sensors-downloader/falcon-sensors/latest-windows-x86_64.exe"
+                  $localPath = "C:\Temp\falcon-sensor.exe"
+                  $cid = & "C:\Program Files\Amazon\AWSCLIV2\aws.exe" ssm get-parameter --name "/crowdstrike/cid" --with-decryption --query "Parameter.Value" --output text --region us-east-1 2>&1
+                  if ([string]::IsNullOrWhiteSpace($cid) -or $cid -match "error|exception") {
+                      Write-Host "ERROR: CID retrieval failed: $cid"
+                      throw "CID retrieval failed"
+                  }
+                  Write-Host "CID retrieved ($($cid.Length) chars)"
+                  $downloadResult = & "C:\Program Files\Amazon\AWSCLIV2\aws.exe" s3 cp $s3Path $localPath --region us-east-1 2>&1
+                  if ($LASTEXITCODE -ne 0) {
+                      Write-Host "ERROR: S3 download failed - $downloadResult"
+                      throw "S3 download failed"
+                  }
+                  if (-not (Test-Path $localPath)) { throw "Downloaded file not found" }
+                  Write-Host "Downloaded: $([math]::Round((Get-Item $localPath).Length/1MB,2)) MB"
+                  $process = Start-Process -FilePath $localPath -ArgumentList "/install /quiet /norestart CID=$cid" -Wait -PassThru
+                  Write-Host "Install exit code: $($process.ExitCode)"
+                  $maxWait = 180
+                  $elapsed = 0
+                  $serviceFound = $false
+                  do {
+                      Start-Sleep -Seconds 10
+                      $elapsed += 10
+                      $svc = Get-Service -Name CSFalconService -ErrorAction SilentlyContinue
+                      if ($svc) {
+                          $serviceFound = $true
+                          Write-Host "Service found: $($svc.Status)"
+                          Set-Service -Name CSFalconService -StartupType Automatic -ErrorAction SilentlyContinue
+                          if ($svc.Status -ne 'Running') {
+                              Start-Service -Name CSFalconService -ErrorAction SilentlyContinue
+                              Start-Sleep -Seconds 5
+                              $svc = Get-Service -Name CSFalconService -ErrorAction SilentlyContinue
+                          }
+                          if ($svc.Status -eq 'Running') {
+                              Write-Host "Falcon Sensor running"
+                              break
+                          }
+                      }
+                  } while ($elapsed -lt $maxWait)
+                  if (-not $serviceFound) { Write-Host "WARNING: Service not found (may start after reboot)" }
+              } catch {
+                  Write-Host "ERROR: $_"
+                  throw
+              }
+
+  - name: validate
+    steps:
+      - name: VerifyCWAgent
+        action: ExecutePowerShell
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              Write-Host "Verifying CloudWatch Agent..."
+              $svc = Get-Service -Name AmazonCloudWatchAgent -ErrorAction SilentlyContinue
+              if ($null -eq $svc) {
+                  Write-Host "WARNING: CloudWatch Agent service not found"
+                  exit 1
+              } elseif ($svc.Status -eq 'Running') {
+                  Write-Host "[OK] CloudWatch Agent is running"
+              } else {
+                  Write-Host "[WARN] CloudWatch Agent installed but not running: $($svc.Status)"
+              }
+
+      - name: VerifyAWSCLI
+        action: ExecutePowerShell
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              Write-Host "Verifying AWS CLI..."
+              $awsExe = "C:\Program Files\Amazon\AWSCLIV2\aws.exe"
+              if (Test-Path $awsExe) {
+                  $version = & $awsExe --version 2>&1
+                  Write-Host "[OK] AWS CLI installed: $version"
+              } else {
+                  Write-Host "WARNING: AWS CLI not found at $awsExe"
+                  exit 1
+              }
+
+      - name: VerifyFalconSensor
+        action: ExecutePowerShell
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              Write-Host "Verifying Falcon Sensor..."
+              $svc = Get-Service -Name CSFalconService -ErrorAction SilentlyContinue
+              if (-not $svc) {
+                  Write-Host "[WARN] Service not found (may start after reboot)"
+                  $falconPath = "C:\Program Files\CrowdStrike\CSFalconService.exe"
+                  if (Test-Path $falconPath) {
+                      $fileInfo = Get-Item $falconPath
+                      Write-Host "[OK] Executable found - v$($fileInfo.VersionInfo.FileVersion)"
+                  } else {
+                      Write-Host "WARNING: Falcon Sensor not installed"
+                      exit 1
+                  }
+                  exit 0
+              }
+              Write-Host "Service found: $($svc.Status)"
+              if ($svc.Status -eq 'Running') {
+                  Write-Host "[OK] Falcon Sensor is running"
+                  exit 0
+              }
+              # Try to start the service
+              $maxAttempts = 6
+              for ($i = 1; $i -le $maxAttempts; $i++) {
+                  try {
+                      Set-Service -Name CSFalconService -StartupType Automatic -ErrorAction Stop
+                      Start-Service -Name CSFalconService -ErrorAction Stop
+                      Start-Sleep -Seconds 10
+                      $svc = Get-Service -Name CSFalconService -ErrorAction SilentlyContinue
+                      if ($svc.Status -eq 'Running') {
+                          Write-Host "[OK] Falcon Sensor started successfully"
+                          exit 0
+                      }
+                  } catch {
+                      Write-Host "Attempt $i/$maxAttempts failed: $_"
+                  }
+                  Start-Sleep -Seconds 5
+              }
+              Write-Host "[WARN] Service not running after $maxAttempts attempts (may need reboot)"

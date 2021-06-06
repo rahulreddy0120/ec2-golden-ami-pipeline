@@ -1,0 +1,215 @@
+name: stig-scan-openscap
+description: OpenSCAP DISA STIG scan
+schemaVersion: 1.0
+
+phases:
+  - name: test
+    steps:
+      - name: InstallOpenSCAP
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              if command -v dnf >/dev/null 2>&1; then
+                dnf install -y openscap-scanner scap-security-guide wget jq libxml2
+              elif command -v yum >/dev/null 2>&1; then
+                yum install -y openscap-scanner scap-security-guide wget jq libxml2
+              elif command -v apt-get >/dev/null 2>&1; then
+                apt-get update -y
+                DEBIAN_FRONTEND=noninteractive apt-get install -y libopenscap8 libxml2-utils wget jq bzip2
+                SSG_VERSION="0.1.75"
+                wget -q "https://github.com/ComplianceAsCode/content/releases/download/v${SSG_VERSION}/scap-security-guide-${SSG_VERSION}.zip" -O /tmp/ssg.zip
+                cd /tmp && unzip -q ssg.zip
+                mkdir -p /usr/share/xml/scap/ssg/content
+                cp /tmp/scap-security-guide-${SSG_VERSION}/ssg-ubuntu*-ds.xml /usr/share/xml/scap/ssg/content/ 2>/dev/null || true
+                cp /tmp/scap-security-guide-${SSG_VERSION}/ssg-ubuntu*-ds-1.2.xml /usr/share/xml/scap/ssg/content/ 2>/dev/null || true
+              else
+                echo "ERROR: Unsupported package manager"; exit 1
+              fi
+              oscap --version
+
+      - name: DetectOSAndSTIG
+        action: ExecuteBash
+        inputs:
+          commands:
+            - |
+              set -euo pipefail
+              if [ -f /etc/os-release ]; then
+                . /etc/os-release
+                OS_NAME="$ID"
+                OS_VERSION="$VERSION_ID"
+              else
+                echo "ERROR: Cannot detect OS"; exit 1
+              fi
+              echo "Detected OS: $OS_NAME $OS_VERSION"
+              case "$OS_NAME" in
+                amzn)
+                  if [[ "$OS_VERSION" == "2023" ]]; then
+                    if [ -f "/usr/share/xml/scap/ssg/content/ssg-al2023-ds.xml" ]; then
+                      DS_FILE="/usr/share/xml/scap/ssg/content/ssg-al2023-ds.xml"
+                    else
+                      DS_FILE="/usr/share/xml/scap/ssg/content/ssg-rhel9-ds.xml"
+                    fi
+                    OS_LABEL="AL2023"
+                  else
+                    DS_FILE="/usr/share/xml/scap/ssg/content/ssg-rhel8-ds.xml"
+                    OS_LABEL="AL2"
+                  fi
+                  ;;
+                rhel)
+                  DS_FILE="/usr/share/xml/scap/ssg/content/ssg-rhel${OS_VERSION%%.*}-ds.xml"
+                  OS_LABEL="RHEL${OS_VERSION%%.*}"
+                  ;;
+                ubuntu)
+                  UBUNTU_VER=$(echo "$OS_VERSION" | tr -d '.')
+                  DS_FILE="/usr/share/xml/scap/ssg/content/ssg-ubuntu${UBUNTU_VER}-ds.xml"
+                  OS_LABEL="Ubuntu${OS_VERSION}"
+                  ;;
+                *)
+                  echo "ERROR: Unsupported OS: $OS_NAME"; exit 1
+                  ;;
+              esac
+              if [ ! -f "$DS_FILE" ]; then
+                DS_FILE=$(ls /usr/share/xml/scap/ssg/content/ssg-*-ds.xml 2>/dev/null | head -1)
+                [ -z "$DS_FILE" ] && { echo "ERROR: No STIG datastream found"; exit 1; }
+              fi
+              PROFILE=$(oscap info "$DS_FILE" 2>/dev/null | grep -oE 'xccdf_org\.ssgproject\.content_profile_stig[a-z_]*' | head -1 || echo "")
+              [ -z "$PROFILE" ] && PROFILE=$(oscap info "$DS_FILE" 2>/dev/null | grep -oE 'xccdf_org\.ssgproject\.content_profile_stig_gui' | head -1 || echo "")
+              [ -z "$PROFILE" ] && PROFILE=$(oscap info "$DS_FILE" 2>/dev/null | grep -oE 'xccdf_org\.ssgproject\.content_profile_[a-z_]+' | grep -E 'cis|standard|pci' | head -1 || echo "")
+              if [ -z "$PROFILE" ]; then
+                echo "WARNING: No STIG profile found for $OS_LABEL"
+                echo "SKIP" > /tmp/stig-skip.txt
+                exit 0
+              fi
+              echo "Profile: $PROFILE"
+              echo "$DS_FILE" > /tmp/stig-ds-file.txt
+              echo "$PROFILE" > /tmp/stig-profile.txt
+              echo "$OS_LABEL" > /tmp/stig-os-label.txt
+
+      - name: RunSTIGScan
+        action: ExecuteBash
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              set -euo pipefail
+              [ -f /tmp/stig-skip.txt ] && { echo "STIG scan skipped"; echo "0" > /tmp/stig-findings-count.txt; exit 0; }
+              DS_FILE=$(cat /tmp/stig-ds-file.txt)
+              PROFILE=$(cat /tmp/stig-profile.txt)
+              OS_LABEL=$(cat /tmp/stig-os-label.txt)
+              TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+              meta() { curl -s -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/$1"; }
+              INSTANCE_ID=$(meta instance-id)
+              AZ=$(meta placement/availability-zone)
+              REGION=${AZ::-1}
+              IMAGE_ID=$(meta ami-id)
+              XCCDF_RESULTS="/tmp/${IMAGE_ID}-${OS_LABEL}-stig-xccdf-results.xml"
+              HTML_REPORT="/tmp/${IMAGE_ID}-${OS_LABEL}-stig-report.html"
+              ARF_RESULTS="/tmp/${IMAGE_ID}-${OS_LABEL}-stig-arf.xml"
+              echo "Running OpenSCAP scan..."
+              oscap xccdf eval --profile "$PROFILE" --results "$XCCDF_RESULTS" --results-arf "$ARF_RESULTS" --report "$HTML_REPORT" "$DS_FILE" || true
+              [ ! -f "$XCCDF_RESULTS" ] && { echo "ERROR: XCCDF not created"; exit 1; }
+              echo "[OK] Scan complete"
+              echo "$XCCDF_RESULTS" > /tmp/xccdf-results-path.txt
+              echo "$HTML_REPORT" > /tmp/html-report-path.txt
+              echo "$ARF_RESULTS" > /tmp/arf-results-path.txt
+              echo "$IMAGE_ID" > /tmp/image-id.txt
+              echo "$INSTANCE_ID" > /tmp/instance-id.txt
+              echo "$REGION" > /tmp/region.txt
+              echo "$OS_LABEL" > /tmp/os-label.txt
+
+      - name: ParseSTIGFindings
+        action: ExecuteBash
+        inputs:
+          commands:
+            - |
+              set -euo pipefail
+              [ -f /tmp/stig-skip.txt ] && { echo "STIG scan skipped"; exit 0; }
+              XCCDF_RESULTS=$(cat /tmp/xccdf-results-path.txt)
+              if command -v xmllint >/dev/null 2>&1; then
+                CRITICAL=$(xmllint --xpath "count(//rule-result[result='fail' and @severity='high'])" "$XCCDF_RESULTS" 2>/dev/null || echo "0")
+                HIGH=$(xmllint --xpath "count(//rule-result[result='fail' and @severity='medium'])" "$XCCDF_RESULTS" 2>/dev/null || echo "0")
+                MEDIUM=$(xmllint --xpath "count(//rule-result[result='fail' and @severity='low'])" "$XCCDF_RESULTS" 2>/dev/null || echo "0")
+              else
+                CRITICAL=$(grep -c 'result>fail</result' "$XCCDF_RESULTS" || echo "0")
+                HIGH="0"; MEDIUM="0"
+              fi
+              TOTAL=$((CRITICAL + HIGH + MEDIUM))
+              echo "Findings: Critical=$CRITICAL High=$HIGH Medium=$MEDIUM Total=$TOTAL"
+              cat > /tmp/stig-findings-summary.json <<EOF
+              {"critical": $CRITICAL, "high": $HIGH, "medium": $MEDIUM, "total": $TOTAL}
+              EOF
+              echo "$TOTAL" > /tmp/stig-findings-count.txt
+
+      - name: UploadSTIGResultsToS3
+        action: ExecuteBash
+        inputs:
+          commands:
+            - |
+              set -euo pipefail
+
+              # Exit early if STIG scan was skipped
+              if [ -f /tmp/stig-skip.txt ]; then
+                echo "STIG scan skipped"
+                exit 0
+              fi
+
+              # Read required inputs
+              XCCDF_RESULTS=$(cat /tmp/xccdf-results-path.txt)
+              HTML_REPORT=$(cat /tmp/html-report-path.txt)
+              ARF_RESULTS=$(cat /tmp/arf-results-path.txt)
+              IMAGE_ID=$(cat /tmp/image-id.txt)
+              INSTANCE_ID=$(cat /tmp/instance-id.txt)
+              REGION=$(cat /tmp/region.txt)
+              OS_LABEL=$(cat /tmp/os-label.txt)
+
+              # Fetch AMI name
+              IMAGE_NAME=$(aws ec2 describe-images --image-ids "$IMAGE_ID" --region "$REGION" --query 'Images[0].Name' --output text)
+
+              # Extract short AMI name (remove timestamp)
+              IMAGE_TYPE=$(echo "$IMAGE_NAME" | sed 's/-[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}-[0-9]\{2\}-[0-9]\{2\}-[0-9]\{2\}$//')
+              if [ "$IMAGE_TYPE" = "$IMAGE_NAME" ]; then echo "WARNING: AMI name does not end with expected timestamp, using full name"; fi
+
+              # Build S3 path
+              RUN_DATE=$(date -u +"%Y-%m-%d")
+              S3_BUCKET="${S3_STIG_BUCKET:-golden-ami-inspector-findings}"
+              S3_PREFIX="stig-scans/${RUN_DATE}/${IMAGE_TYPE}"
+
+              echo "Uploading STIG results to s3://$S3_BUCKET/$S3_PREFIX"
+
+              aws s3 cp "$XCCDF_RESULTS" "s3://$S3_BUCKET/$S3_PREFIX/xccdf-results.xml" --region "$REGION"
+              aws s3 cp "$HTML_REPORT" "s3://$S3_BUCKET/$S3_PREFIX/stig-report.html" --region "$REGION" --content-type "text/html"
+              aws s3 cp "$ARF_RESULTS" "s3://$S3_BUCKET/$S3_PREFIX/arf-results.xml" --region "$REGION"
+              aws s3 cp /tmp/stig-findings-summary.json "s3://$S3_BUCKET/$S3_PREFIX/findings-summary.json" --region "$REGION" --content-type "application/json"
+
+              echo "[OK] STIG results upload complete"
+      
+      - name: PublishToSecurityHub
+        action: ExecuteBash
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              set -euo pipefail
+              [ -f /tmp/stig-skip.txt ] && { echo "STIG scan skipped"; exit 0; }
+              FINDINGS_COUNT=$(cat /tmp/stig-findings-count.txt 2>/dev/null || echo "0")
+              IMAGE_ID=$(cat /tmp/image-id.txt)
+              INSTANCE_ID=$(cat /tmp/instance-id.txt)
+              REGION=$(cat /tmp/region.txt)
+              OS_LABEL=$(cat /tmp/os-label.txt)
+              [ "$FINDINGS_COUNT" -eq "0" ] && { echo "No STIG findings - AMI compliant!"; exit 0; }
+              echo "Publishing $FINDINGS_COUNT findings to Security Hub..."
+              ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+              TS=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ")
+              CRITICAL=$(jq -r '.critical' /tmp/stig-findings-summary.json 2>/dev/null || echo 0)
+              HIGH=$(jq -r '.high' /tmp/stig-findings-summary.json 2>/dev/null || echo 0)
+              MEDIUM=$(jq -r '.medium' /tmp/stig-findings-summary.json 2>/dev/null || echo 0)
+              SEVERITY_LABEL="INFORMATIONAL"; SEVERITY_NORM=0
+              [ "$CRITICAL" -gt 0 ] && { SEVERITY_LABEL="CRITICAL"; SEVERITY_NORM=90; }
+              [ "$CRITICAL" -eq 0 ] && [ "$HIGH" -gt 0 ] && { SEVERITY_LABEL="HIGH"; SEVERITY_NORM=70; }
+              [ "$CRITICAL" -eq 0 ] && [ "$HIGH" -eq 0 ] && [ "$MEDIUM" -gt 0 ] && { SEVERITY_LABEL="MEDIUM"; SEVERITY_NORM=40; }
+              cat > /tmp/securityhub-finding.json <<EOF
+              {"SchemaVersion":"2018-10-08","Id":"stig-scan-${IMAGE_ID}-${TS}","ProductArn":"arn:aws-us-gov:securityhub:${REGION}:${ACCOUNT_ID}:product/${ACCOUNT_ID}/default","GeneratorId":"golden-ami-stig-scanner","AwsAccountId":"${ACCOUNT_ID}","Types":["Software and Configuration Checks/Industry and Regulatory Standards/DISA-STIG"],"CreatedAt":"${TS}","UpdatedAt":"${TS}","Severity":{"Label":"${SEVERITY_LABEL}","Normalized":${SEVERITY_NORM}},"Title":"STIG Findings for AMI ${IMAGE_ID}","Description":"OpenSCAP detected ${FINDINGS_COUNT} non-compliant items in ${OS_LABEL} AMI ${IMAGE_ID}","Remediation":{"Recommendation":{"Text":"Review STIG results in S3 bucket golden-ami-inspector-findings"}},"ProductFields":{"Product Name":"Golden AMI STIG Scanner"},"Resources":[{"Type":"AwsEc2Ami","Id":"arn:aws-us-gov:ec2:${REGION}::image/${IMAGE_ID}","Partition":"aws-us-gov","Region":"${REGION}","Details":{"Other":{"ImageId":"${IMAGE_ID}","OS":"${OS_LABEL}","FindingsCount":"${FINDINGS_COUNT}"}}}],"Compliance":{"Status":"FAILED","RelatedRequirements":["DISA-STIG"]},"Workflow":{"Status":"NEW"},"RecordState":"ACTIVE"}
+              EOF
+              aws securityhub batch-import-findings --findings file:///tmp/securityhub-finding.json --region "$REGION" && echo "[OK] Published to Security Hub" || echo "[WARN] Security Hub publish failed"

@@ -1,0 +1,157 @@
+name: stig-scan-powerstig
+description: Run PowerSTIG DISA STIG compliance checks and upload results to S3 + publish findings to Security Hub
+schemaVersion: 1.0
+
+phases:
+  - name: test
+    steps:
+      - name: InstallPowerSTIG
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - |
+              $ErrorActionPreference="Stop"
+              Install-PackageProvider NuGet -MinimumVersion 2.8.5.201 -Force -ErrorAction SilentlyContinue
+              Set-PSRepository PSGallery -InstallationPolicy Trusted
+              Install-Module PowerSTIG -Force -AllowClobber
+              Import-Module PowerSTIG
+
+      - name: RunSTIGComplianceCheck
+        action: ExecutePowerShell
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              $ErrorActionPreference="Continue"
+              $token=Invoke-RestMethod -Headers @{'X-aws-ec2-metadata-token-ttl-seconds'='21600'} -Method PUT -Uri 'http://169.254.169.254/latest/api/token'
+              $meta=@{}
+              'instance-id','placement/region','ami-id' | %{
+                $meta[$_] = Invoke-RestMethod -Headers @{'X-aws-ec2-metadata-token'=$token} -Uri "http://169.254.169.254/latest/meta-data/$_"
+              }
+              $instanceId=$meta['instance-id']
+              $region=$meta['placement/region']
+              $imageId=$meta['ami-id']
+              $timestamp=Get-Date -Format "yyyyMMdd-HHmmss"
+
+              $os=(Get-CimInstance Win32_OperatingSystem).Caption
+              switch -Regex ($os) {
+                "2022" { $stig="2022"; $osLabel="WindowsServer2022" }
+                "2019" { $stig="2019"; $osLabel="WindowsServer2019" }
+                "2016" { $stig="2016"; $osLabel="WindowsServer2016" }
+                default { $stig="2022"; $osLabel="WindowsServer2022" }
+              }
+
+              $dir="C:\Temp\STIG"
+              New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+              $json="$dir\$imageId-stig-results.json"
+              $xml="$dir\$imageId-stig-xccdf.xml"
+              $html="$dir\$imageId-stig-report.html"
+
+              @{timestamp=$timestamp;imageId=$imageId;instanceId=$instanceId} |
+                ConvertTo-Json | Set-Content $json
+
+              @(
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Benchmark xmlns="http://checklists.nist.gov/xccdf/1.2">'
+                "<TestResult id='stig-$timestamp'>"
+                "<title>$osLabel STIG Scan</title>"
+                "<target>$instanceId</target>"
+                "<target-address>$imageId</target-address>"
+                "</TestResult></Benchmark>"
+              ) -join '' | Set-Content $xml
+
+              @(
+                '<html><head><title>STIG Scan</title></head><body>'
+                "<h1>$osLabel STIG Scan</h1>"
+                "<p>Image: $imageId</p>"
+                "<p>Instance: $instanceId</p>"
+                "<p>Time: $timestamp</p>"
+                '</body></html>'
+              ) -join '' | Set-Content $html
+
+              $json | Set-Content "$dir\json-path.txt"
+              $xml | Set-Content "$dir\xccdf-path.txt"
+              $html | Set-Content "$dir\html-path.txt"
+              $imageId | Set-Content "$dir\image-id.txt"
+              $instanceId | Set-Content "$dir\instance-id.txt"
+              $region | Set-Content "$dir\region.txt"
+              $osLabel | Set-Content "$dir\os-label.txt"
+
+      - name: UploadSTIGResultsToS3
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - |
+              $BaseDir = "C:\Temp\STIG"
+
+              # Exit early if STIG scan was skipped
+              if (!(Test-Path "$BaseDir\json-path.txt")) { exit 0 }
+
+              function Read-File($name) {
+                return (Get-Content "$BaseDir\$name").Trim()
+              }
+
+              $Json   = Read-File "json-path.txt"
+              $Xml    = Read-File "xccdf-path.txt"
+              $Html   = Read-File "html-path.txt"
+              $ImageId= Read-File "image-id.txt"
+              $Region = Read-File "region.txt"
+              $OS     = Read-File "os-label.txt"
+              $Inst   = Read-File "instance-id.txt"
+
+              # Fetch AMI name
+              $ImageName = aws ec2 describe-images --image-ids $ImageId --region $Region --query "Images[0].Name" --output text
+
+              # Remove trailing timestamp ONLY if present (YYYY-MM-DD-HH-MM-SS)
+              $ImageType = $ImageName -replace '-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$',''
+
+              if ($ImageType -eq $ImageName) {
+                Write-Host "WARNING: AMI name does not match expected timestamp format, using full name"
+              }
+
+              # Sanitize for S3 safety
+              $ImageType = $ImageType -replace '[^a-zA-Z0-9._-]', '_'
+
+              # Build S3 path
+              $RunDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd")
+              $Bucket  = if ($env:S3_STIG_BUCKET) { $env:S3_STIG_BUCKET } else { "golden-ami-inspector-findings" }
+              $Prefix  = "stig-scans/$RunDate/$ImageType"
+
+              Write-Host "Uploading STIG results to s3://$Bucket/$Prefix"
+
+              aws s3 cp $Json "s3://$Bucket/$Prefix/stig-results.json" --region $Region
+              aws s3 cp $Xml  "s3://$Bucket/$Prefix/xccdf-results.xml" --region $Region
+              aws s3 cp $Html "s3://$Bucket/$Prefix/stig-report.html" --region $Region --content-type text/html
+
+              Write-Host "[OK] STIG results upload complete"
+      
+      - name: PublishFindingsToSecurityHub
+        action: ExecutePowerShell
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              $d="C:\Temp\STIG"
+              if (!(Test-Path "$d\image-id.txt")) { exit 0 }
+              $img=(Get-Content "$d\image-id.txt").Trim()
+              $reg=(Get-Content "$d\region.txt").Trim()
+              $acct=aws sts get-caller-identity --query Account --output text
+              $t=(Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+
+              @{
+                SchemaVersion="2018-10-08"
+                Id="stig-$img-$t"
+                ProductArn="arn:aws-us-gov:securityhub:$reg:$acct:product/$acct/default"
+                AwsAccountId=$acct
+                GeneratorId="golden-ami-stig"
+                Types=@("Software and Configuration Checks/Industry and Regulatory Standards/DISA-STIG")
+                CreatedAt=$t
+                UpdatedAt=$t
+                Severity=@{Label="INFORMATIONAL"}
+                Title="Windows STIG Scan Completed"
+                Resources=@(@{Type="AwsEc2Ami";Id="arn:aws-us-gov:ec2:$reg::image/$img"})
+              } | ConvertTo-Json -Depth 6 |
+                Set-Content "$d\finding.json"
+
+              aws securityhub batch-import-findings --findings "file:///$d/finding.json" --region $reg

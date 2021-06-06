@@ -1,0 +1,211 @@
+name: stig-high-remediation-ubuntu
+description: Remediate HIGH severity STIG findings for Ubuntu 22.04 (GRUB password, PAM hardening)
+schemaVersion: 1.0
+
+phases:
+  - name: build
+    steps:
+      - name: ConfigureGRUBPassword
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              echo "=== Remediating HIGH: Set the UEFI Boot Loader Password ==="
+              echo "Note: AWS EC2 does not provide direct UEFI access."
+              echo "Configuring GRUB password to protect boot entry modifications."
+
+              GRUB_PASSWORD=$(openssl rand -base64 24 | tr -d '/+=' | head -c 20)
+
+              mkdir -p /root/.grub-security
+              chmod 700 /root/.grub-security
+              echo "$GRUB_PASSWORD" > /root/.grub-security/grub-password
+              chmod 600 /root/.grub-security/grub-password
+
+              echo "Generating GRUB password hash..."
+              GRUB_HASH=$(echo -e "$GRUB_PASSWORD\n$GRUB_PASSWORD" | grub-mkpasswd-pbkdf2 2>/dev/null | grep "grub.pbkdf2" | awk '{print $NF}')
+
+              if [ -n "$GRUB_HASH" ]; then
+                echo "GRUB password hash generated successfully"
+
+                echo '#!/bin/sh' > /etc/grub.d/40_custom
+                echo 'exec tail -n +3 $0' >> /etc/grub.d/40_custom
+                echo '# Custom GRUB configuration for STIG compliance' >> /etc/grub.d/40_custom
+                echo '' >> /etc/grub.d/40_custom
+                echo '# STIG: Set boot loader password' >> /etc/grub.d/40_custom
+                echo 'set superusers="grubadmin"' >> /etc/grub.d/40_custom
+                echo "password_pbkdf2 grubadmin $GRUB_HASH" >> /etc/grub.d/40_custom
+
+                chmod 755 /etc/grub.d/40_custom
+
+                if [ -f /etc/grub.d/10_linux ]; then
+                  sed -i 's/menuentry /menuentry --unrestricted /g' /etc/grub.d/10_linux 2>/dev/null || true
+                fi
+
+                echo "Updating GRUB configuration..."
+                update-grub 2>/dev/null || grub-mkconfig -o /boot/grub/grub.cfg 2>/dev/null || true
+
+                echo "GRUB password configured successfully"
+              else
+                echo "WARNING: Could not generate GRUB password hash"
+                echo "This may be acceptable for cloud instances where UEFI access is restricted"
+              fi
+
+              echo "=== GRUB password configuration completed ==="
+
+      - name: HardenPAMConfiguration
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              echo "=== Hardening PAM configuration for Ubuntu ==="
+
+              echo "Configuring PAM to prevent empty password logins..."
+
+              if [ -f /etc/pam.d/common-auth ]; then
+                if grep -q "nullok" /etc/pam.d/common-auth; then
+                  sed -i 's/\s*nullok//g' /etc/pam.d/common-auth
+                  echo "Removed nullok from common-auth"
+                fi
+              fi
+
+              if [ -f /etc/pam.d/common-password ]; then
+                if grep -q "nullok" /etc/pam.d/common-password; then
+                  sed -i 's/\s*nullok//g' /etc/pam.d/common-password
+                  echo "Removed nullok from common-password"
+                fi
+              fi
+
+              if [ -f /etc/login.defs ]; then
+                if ! grep -q "^ENCRYPT_METHOD SHA512" /etc/login.defs; then
+                  sed -i 's/^ENCRYPT_METHOD.*/ENCRYPT_METHOD SHA512/' /etc/login.defs 2>/dev/null || \
+                    echo "ENCRYPT_METHOD SHA512" >> /etc/login.defs
+                fi
+              fi
+
+              echo "=== PAM hardening completed ==="
+
+      - name: VerifyPackageIntegrity
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              echo "=== Verifying Ubuntu package integrity ==="
+
+              apt-get update -y
+              DEBIAN_FRONTEND=noninteractive apt-get install -y debsums
+
+              echo "Checking for modified package files..."
+              MODIFIED_FILES=$(debsums -c 2>/dev/null || true)
+
+              if [ -n "$MODIFIED_FILES" ]; then
+                echo "Found modified package files:"
+                echo "$MODIFIED_FILES"
+
+                for file in $MODIFIED_FILES; do
+                  if [ -e "$file" ]; then
+                    PKG=$(dpkg -S "$file" 2>/dev/null | cut -d: -f1 || true)
+                    if [ -n "$PKG" ]; then
+                      echo "Reinstalling package: $PKG"
+                      DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y "$PKG" 2>/dev/null || true
+                    fi
+                  fi
+                done
+              else
+                echo "No modified package files found"
+              fi
+
+              echo "=== Package integrity verification completed ==="
+
+      - name: SetSecureFilePermissions
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              echo "=== Setting secure file permissions ==="
+
+              chmod 644 /etc/passwd
+              chmod 0000 /etc/shadow
+              chmod 644 /etc/group
+              chmod 0000 /etc/gshadow 2>/dev/null || true
+
+              if [ -d /boot/grub ]; then
+                chmod 700 /boot/grub
+                chmod 600 /boot/grub/grub.cfg 2>/dev/null || true
+              fi
+
+              if [ -d /etc/ssh ]; then
+                chmod 600 /etc/ssh/sshd_config 2>/dev/null || true
+                chmod 600 /etc/ssh/ssh_host_*_key 2>/dev/null || true
+                chmod 644 /etc/ssh/ssh_host_*_key.pub 2>/dev/null || true
+              fi
+
+              chmod 750 /var/log 2>/dev/null || true
+              find /var/log -type f -exec chmod 640 {} \; 2>/dev/null || true
+
+              find /etc -type f -perm -0002 -exec chmod o-w {} \; 2>/dev/null || true
+
+              echo "=== File permissions set ==="
+
+  - name: validate
+    steps:
+      - name: ValidateGRUBPassword
+        action: ExecuteBash
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              echo "Validating GRUB password configuration..."
+
+              if grep -q "superusers" /etc/grub.d/40_custom 2>/dev/null; then
+                echo "OK: GRUB superuser configured"
+              else
+                echo "WARNING: GRUB superuser not configured"
+              fi
+
+              if grep -q "password_pbkdf2" /etc/grub.d/40_custom 2>/dev/null; then
+                echo "OK: GRUB password hash configured"
+              else
+                echo "WARNING: GRUB password hash not configured"
+              fi
+
+      - name: ValidatePAMConfiguration
+        action: ExecuteBash
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              echo "Validating PAM configuration..."
+
+              if grep -q "nullok" /etc/pam.d/common-auth 2>/dev/null; then
+                echo "WARNING: nullok still present in common-auth"
+              else
+                echo "OK: common-auth does not allow empty passwords"
+              fi
+
+              if grep -q "nullok" /etc/pam.d/common-password 2>/dev/null; then
+                echo "WARNING: nullok still present in common-password"
+              else
+                echo "OK: common-password does not allow empty passwords"
+              fi
+
+      - name: ValidateFilePermissions
+        action: ExecuteBash
+        onFailure: Continue
+        inputs:
+          commands:
+            - |
+              echo "Validating critical file permissions..."
+
+              SHADOW_PERMS=$(stat -c "%a" /etc/shadow 2>/dev/null)
+              if [ "$SHADOW_PERMS" = "0" ] || [ "$SHADOW_PERMS" = "000" ]; then
+                echo "OK: /etc/shadow has restrictive permissions ($SHADOW_PERMS)"
+              else
+                echo "WARNING: /etc/shadow permissions are $SHADOW_PERMS (expected 000)"
+              fi
+
+              LOG_PERMS=$(stat -c "%a" /var/log 2>/dev/null)
+              echo "INFO: /var/log permissions are $LOG_PERMS"

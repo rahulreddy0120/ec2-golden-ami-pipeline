@@ -1,0 +1,39 @@
+name: windows-updates-and-ssm
+description: Apply Windows updates and ensure SSM agent (hardening applied by AWS STIG component)
+schemaVersion: 1.0
+
+phases:
+  - name: build
+    steps:
+      - name: EnsureSSMAgent
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - |
+              $ErrorActionPreference = "Stop"
+              Write-Host "[*] Ensuring SSM Agent is enabled..."
+              Set-Service -Name AmazonSSMAgent -StartupType Automatic
+              Start-Service -Name AmazonSSMAgent -ErrorAction SilentlyContinue
+
+      - name: ApplyUpdates
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - |
+              $ErrorActionPreference="Continue"
+              # Use COM API to install downloaded updates
+              try{$s=New-Object -ComObject Microsoft.Update.Session;$sr=$s.CreateUpdateSearcher().Search("IsInstalled=0 and Type='Software'");if($sr.Updates.Count -gt 0){$c=New-Object -ComObject Microsoft.Update.UpdateColl;$sr.Updates|?{$_.IsDownloaded}|%{$c.Add($_)|Out-Null};if($c.Count -gt 0){$i=$s.CreateUpdateInstaller();$i.Updates=$c;$i.Install()|Out-Null}}}catch{Write-Host "COM API: $_"}
+              # Trigger UsoClient
+              if(Get-Command UsoClient -EA SilentlyContinue){UsoClient StartScan;UsoClient StartDownload;UsoClient StartInstall}
+              Write-Host "Windows Update triggered"
+
+  - name: validate
+    steps:
+      - name: VerifySSMAgent
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - |
+              $svc = Get-Service -Name AmazonSSMAgent -ErrorAction SilentlyContinue
+              if ($null -eq $svc -or $svc.Status -ne 'Running') { throw "SSM Agent not running" }
+

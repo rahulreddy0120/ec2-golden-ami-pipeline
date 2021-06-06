@@ -1,0 +1,96 @@
+name: update-and-harden
+description: Update OS, SSM agent, CIS/STIG hardening
+schemaVersion: 1.0
+
+phases:
+  - name: build
+    steps:
+      - name: UpdatePackages
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              if command -v dnf >/dev/null 2>&1; then dnf -y update
+              elif command -v yum >/dev/null 2>&1; then yum -y update
+              elif command -v apt-get >/dev/null 2>&1; then apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y; fi
+
+      - name: EnsureSSMAgent
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              if systemctl list-unit-files | grep -q amazon-ssm-agent; then systemctl enable --now amazon-ssm-agent || true
+              elif snap list 2>/dev/null | grep -q amazon-ssm-agent; then systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent || true
+              else
+                command -v dnf >/dev/null 2>&1 && dnf -y install amazon-ssm-agent || command -v yum >/dev/null 2>&1 && yum -y install amazon-ssm-agent || true
+                systemctl enable --now amazon-ssm-agent || true
+              fi
+
+      - name: BasicHardening
+        action: ExecuteBash
+        inputs:
+          commands:
+            - set -euo pipefail
+            - |
+              command -v dnf >/dev/null 2>&1 && dnf -y install audit audispd-plugins aide libpwquality chrony || command -v yum >/dev/null 2>&1 && yum -y install audit audispd-plugins aide libpwquality chrony || true
+
+              sed -i 's/^#\?PasswordAuthentication .*/PasswordAuthentication no/;s/^#\?PermitRootLogin .*/PermitRootLogin prohibit-password/;s/^#\?PermitEmptyPasswords .*/PermitEmptyPasswords no/;s/^#\?PermitUserEnvironment .*/PermitUserEnvironment no/;s/^#\?ClientAliveInterval .*/ClientAliveInterval 300/;s/^#\?ClientAliveCountMax .*/ClientAliveCountMax 0/;s/^#\?X11Forwarding .*/X11Forwarding no/;s/^#\?MaxAuthTries .*/MaxAuthTries 4/;s/^#\?MaxSessions .*/MaxSessions 10/;s/^#\?LogLevel .*/LogLevel INFO/;s/^#\?HostbasedAuthentication .*/HostbasedAuthentication no/;s/^#\?IgnoreRhosts .*/IgnoreRhosts yes/;s/^#\?Banner .*/Banner \/etc\/issue.net/' /etc/ssh/sshd_config
+
+              echo "Authorized uses only. All activity may be monitored and reported." > /etc/issue.net
+              systemctl enable --now sshd || true
+              echo "* hard core 0" >> /etc/security/limits.conf
+
+              # --- STIG-safe sysctl handling ---
+              rm -f /etc/sysctl.d/99-sysctl.conf 2>/dev/null || true
+              cat <<EOF > /etc/sysctl.d/99-custom-stig.conf
+              fs.suid_dumpable = 0
+              kernel.randomize_va_space = 2
+              EOF
+              chmod 0644 /etc/sysctl.d/99-custom-stig.conf
+              sysctl --system || true
+
+              echo "umask 027" >> /etc/profile
+              echo "umask 027" >> /etc/bashrc
+
+              chmod 1777 /tmp /var/tmp || true
+              chmod 644 /etc/passwd /etc/group /etc/passwd- /etc/group-
+              chmod 600 /etc/shadow /etc/gshadow /etc/shadow- /etc/gshadow-
+              chown root:root /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/passwd- /etc/shadow- /etc/group- /etc/gshadow-
+
+              sed -i 's/^PASS_MAX_DAYS.*/PASS_MAX_DAYS 60/;s/^PASS_MIN_DAYS.*/PASS_MIN_DAYS 1/;s/^PASS_WARN_AGE.*/PASS_WARN_AGE 7/;s/^PASS_MIN_LEN.*/PASS_MIN_LEN 14/;s/^UMASK.*/UMASK 027/' /etc/login.defs
+
+              for user in $(awk -F: '$3 >= 1000 && $1 != "nobody" {print $1}' /etc/passwd); do
+                chage --maxdays 60 --mindays 1 --warndays 7 "$user" 2>/dev/null || true
+              done
+
+              # --- runtime file normalization (STIG) ---
+              chown root:root /var/log/lastlog 2>/dev/null || true
+              chmod 0644 /var/log/lastlog 2>/dev/null || true
+              chown root:root /run/cloud-init 2>/dev/null || true
+              chmod 0755 /run/cloud-init 2>/dev/null || true
+
+              # --- FINAL RPM normalization ---
+              rpm --setperms systemd-udev efi-filesystem 2>/dev/null || true
+              rpm --setugids systemd-udev efi-filesystem 2>/dev/null || true
+
+              if rpm -Va | grep '^.M' | grep -v '/boot/efi/EFI'; then
+                echo "ERROR: Unexpected RPM permission mismatches"
+                rpm -Va | grep '^.M'
+                exit 1
+              fi
+
+  - name: validate
+    steps:
+      - name: VerifySSH
+        action: ExecuteBash
+        inputs:
+          commands:
+            - test -f /etc/ssh/sshd_config
+
+      - name: VerifySSMAgent
+        action: ExecuteBash
+        inputs:
+          commands:
+            - systemctl is-enabled amazon-ssm-agent || systemctl is-enabled snap.amazon-ssm-agent.amazon-ssm-agent || true
